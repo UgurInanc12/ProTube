@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod downloader;
 mod jobs;
 mod library;
 mod media;
@@ -106,6 +107,7 @@ struct App {
     url: String,
     gen_id: u64,
     loading: bool,
+    analysis_stop: Stop,
     video: Option<source::Video>,
     art: Option<TextureHandle>,
     error: String,
@@ -178,6 +180,7 @@ impl App {
             url: String::new(),
             gen_id: 0,
             loading: false,
+            analysis_stop: Arc::new(AtomicBool::new(false)),
             video: None,
             art: None,
             error: String::new(),
@@ -231,6 +234,7 @@ impl App {
         });
     }
     fn reset_video(&mut self) {
+        self.analysis_stop.store(true, Ordering::Relaxed);
         self.gen_id += 1;
         self.video = None;
         self.loading = false;
@@ -247,8 +251,13 @@ impl App {
         let id = self.gen_id;
         let input = self.url.trim().to_owned();
         self.loading = true;
+        self.analysis_stop = Arc::new(AtomicBool::new(false));
+        let stop = self.analysis_stop.clone();
         spawn(&self.ctx, &self.tx, move || {
-            Msg::Video(id, source::analyze(&input).map_err(|e| e.to_string()))
+            Msg::Video(
+                id,
+                source::analyze_cancellable(&input, &stop).map_err(|e| e.to_string()),
+            )
         });
     }
     fn show_file(&mut self, path: PathBuf) {
@@ -537,6 +546,12 @@ impl App {
             });
             if !self.error.is_empty() {
                 ui.colored_label(WARN, &self.error);
+                if let Ok(id) = source::video_id(&self.url) {
+                    ui.hyperlink_to(
+                        "YouTube’da aç ↗",
+                        format!("https://www.youtube.com/watch?v={id}"),
+                    );
+                }
             }
         });
         if let Some(due) = self.due {
@@ -597,7 +612,7 @@ impl App {
             if v.streams.is_empty() {
                 ui.colored_label(
                     WARN,
-                    "YouTube bu video için doğrudan indirilebilir görüntü veya ses sunmadı.",
+                    if v.sabr {"YouTube bu videoyu oynatıcı akışıyla (SABR) sunuyor. ProTube henüz bu akışı kaydedemiyor."}else{"YouTube bu video için doğrudan indirilebilir görüntü veya ses sunmadı."},
                 );
                 ui.horizontal_wrapped(|ui| {
                     ui.hyperlink_to(
@@ -686,6 +701,11 @@ impl App {
                 return;
             }
             let width = ui.available_width().min(490.);
+            if self.mode < 2 && let Some(n) = source::lowest(&choices)
+                && chip(ui, &format!("En düşük çözünürlük · {}p", choices[n].height), self.primary == n)
+            {
+                self.primary = n;
+            }
             ComboBox::from_id_salt("quality").width(width).show_index(
                 ui,
                 &mut self.primary,
@@ -694,13 +714,14 @@ impl App {
             );
             let first = choices[self.primary];
             let second = if self.mode == 0 && !first.audio {
+                let preferred = audio.iter().position(|a| jobs::stream_ext(first,Some(a))==first.ext).unwrap_or(0);
                 ComboBox::from_id_salt("audio").width(width).show_index(
                     ui,
                     &mut self.audio,
-                    audio.len(),
-                    |i| &audio[i].label,
+                    audio.len()+1,
+                    |i| if i==0 {format!("Otomatik · {}",audio[preferred].label)} else {audio[i-1].label.clone()},
                 );
-                Some(audio[self.audio])
+                Some(audio[self.audio.checked_sub(1).unwrap_or(preferred)])
             } else {
                 None
             };
@@ -1126,7 +1147,7 @@ impl App {
         panel().show(ui,|ui|{
         ui.set_width(ui.available_width());
         ui.label(text("Medya araçları",18.,INK));
-        for file in ["ffmpeg.exe","ffprobe.exe"]{
+        for file in ["yt-dlp/yt-dlp.exe","node.exe","ffmpeg.exe","ffprobe.exe"]{
             let found=std::env::current_exe().is_ok_and(|p|p.with_file_name("tools").join(file).is_file());
             ui.colored_label(if found{AQUA}else{WARN},format!("{}    ·    {}",file,if found{"Pakette mevcut"}else{"Eksik"}));
         }

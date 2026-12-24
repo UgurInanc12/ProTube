@@ -174,7 +174,7 @@ impl Job {
                 }
             }
             Task::Text(url) => {
-                source::download(url, &primary, cancel, &|n, total| {
+                source::download(url, &primary, 0, cancel, &|n, total| {
                     report("Altyazı alınıyor", fraction(n, total))
                 })?;
             }
@@ -186,12 +186,12 @@ impl Job {
             } => {
                 let split = audio.is_some();
                 let scale = if split { 0.78 } else { 0.95 };
-                source::download(&first.url, &primary, cancel, &|n, total| {
+                source::download_stream(&self.url, first, &primary, cancel, &|n, total| {
                     report("İndiriliyor", scale * fraction(n, total))
                 })?;
                 stopped(cancel)?;
                 if let Some(track) = audio {
-                    source::download(&track.url, &secondary, cancel, &|n, total| {
+                    source::download_stream(&self.url, track, &secondary, cancel, &|n, total| {
                         report("Ses alınıyor", 0.78 + 0.12 * fraction(n, total))
                     })?;
                     media::process(
@@ -236,6 +236,128 @@ impl Job {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn verify_video(file: &Path, height: u32, seconds: u64) -> Result<()> {
+        let info = media::probe(file)?;
+        ensure!(
+            info.video && !info.audio && info.height == height,
+            "Unexpected tracks or height"
+        );
+        ensure!(
+            seconds > 0 && info.duration > 0. && (info.duration - seconds as f64).abs() <= 1.,
+            "Unexpected duration"
+        );
+        let status = std::process::Command::new(
+            std::env::current_exe()?
+                .with_file_name("tools")
+                .join("ffmpeg.exe"),
+        )
+        .args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-xerror",
+            "-abort_on",
+            "empty_output",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+        ])
+        .arg(file)
+        .args(["-map", "0:V:0", "-an", "-f", "null", "-"])
+        .status()?;
+        ensure!(status.success(), "Video decode failed");
+        println!(
+            "{}p {:.2}s {} bytes",
+            info.height,
+            info.duration,
+            fs::metadata(file)?.len()
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Requires PROTUBE_VIDEO_TEST_URL for a permitted, video-only download"]
+    fn live_lowest_video() -> Result<()> {
+        let url = std::env::var("PROTUBE_VIDEO_TEST_URL")?;
+        let v = source::analyze(&url)?;
+        let choices: Vec<_> = v.streams.iter().filter(|s| s.video && !s.audio).collect();
+        let index =
+            source::lowest(&choices).context("No video-only stream. Download NOT verified.")?;
+        let first = choices[index];
+        let root = std::env::current_dir()?.join("target/live-media");
+        let job = Job {
+            root,
+            title: v.title,
+            url: format!("https://www.youtube.com/watch?v={}", v.id),
+            ext: first.ext.clone(),
+            task: Task::Fetch {
+                first: first.clone(),
+                audio: None,
+                silent: true,
+                extract: false,
+            },
+        };
+        let file = job.run(&AtomicBool::new(false), &|_, _| {})?;
+        verify_video(&file, first.height, v.duration)?;
+        println!("{}", file.display());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Requires PROTUBE_AV_TEST_URL for a permitted clip with separate video and audio"]
+    fn live_pair_and_extract() -> Result<()> {
+        let url = std::env::var("PROTUBE_AV_TEST_URL")?;
+        let v = source::analyze(&url)?;
+        let choices: Vec<_> = v
+            .streams
+            .iter()
+            .filter(|s| s.video && !s.audio && s.ext == "mp4")
+            .collect();
+        let first = choices[source::lowest(&choices).context("No video")?];
+        let audio = v
+            .streams
+            .iter()
+            .find(|s| !s.video && s.audio && s.ext == "m4a")
+            .context("No M4A")?;
+        let cancel = AtomicBool::new(false);
+        let job = Job {
+            root: std::env::current_dir()?.join("target/live-media"),
+            title: v.title,
+            url: format!("https://www.youtube.com/watch?v={}", v.id),
+            ext: stream_ext(first, Some(audio)),
+            task: Task::Fetch {
+                first: first.clone(),
+                audio: Some(audio.clone()),
+                silent: false,
+                extract: false,
+            },
+        };
+        let file = job.run(&cancel, &|_, _| {})?;
+        check(&file, &cancel, true, true)?;
+        let info = media::probe(&file)?;
+        ensure!(
+            info.height == first.height && (info.duration - v.duration as f64).abs() <= 1.,
+            "Unexpected media"
+        );
+        let local = Job {
+            root: file.parent().unwrap().into(),
+            title: "test".into(),
+            url: String::new(),
+            ext: "mp3".into(),
+            task: Task::Local {
+                input: file,
+                action: Action::Extract { bitrate_kbps: 192 },
+            },
+        };
+        let mp3 = local.run(&cancel, &|_, _| {})?;
+        check(&mp3, &cancel, false, true)?;
+        println!(
+            "{} and {}",
+            info.description,
+            media::probe(&mp3)?.description
+        );
+        Ok(())
+    }
     #[test]
     fn cancelled_import_removes_only_the_unfinished_session() {
         let root = std::env::temp_dir().join(format!("protube-import-{}", std::process::id()));
@@ -279,7 +401,7 @@ mod tests {
             "-f",
             "lavfi",
             "-i",
-            "color=size=320x180:rate=25",
+            "color=size=256x144:rate=25",
             "-f",
             "lavfi",
             "-i",
@@ -336,6 +458,53 @@ mod tests {
         }
         local("mkv", Action::Remux)?;
         let silent = local("mp4", Action::Silent)?;
+        verify_video(&silent, 144, 1)?;
+        // Exercise the same HTTP, session, probing and commit path as a video-only job.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?;
+        let bytes = fs::read(&silent)?;
+        let size = bytes.len() as u64;
+        let server = std::thread::spawn(move || -> std::io::Result<()> {
+            let (mut client, _) = listener.accept()?;
+            let mut buf = [0; 4096];
+            assert!(client.read(&mut buf)? > 0);
+            write!(
+                client,
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\n\r\n",
+                bytes.len()
+            )?;
+            client.write_all(&bytes)
+        });
+        let first = Stream {
+            id: "sample".into(),
+            url: Some(format!("http://{address}/sample.mp4")),
+            ext: "mp4".into(),
+            height: 144,
+            fps: 25,
+            bitrate: 0,
+            size,
+            video: true,
+            audio: false,
+            label: "test".into(),
+        };
+        let copy = run(Job {
+            root: root.clone(),
+            url: String::new(),
+            ext: "mp4".into(),
+            title: "HTTP".into(),
+            task: Task::Fetch {
+                first,
+                audio: None,
+                silent: true,
+                extract: false,
+            },
+        })?;
+        server.join().unwrap()?;
+        verify_video(&copy, 144, 1)?;
+        assert_eq!(fs::read(&silent)?, fs::read(&copy)?);
+        fs::remove_file(&copy)?;
+        fs::remove_file(copy.parent().unwrap().join("session.json"))?;
+        fs::remove_dir(copy.parent().unwrap())?;
         let merged = root.join("merged.mp4");
         media::process(
             &silent,

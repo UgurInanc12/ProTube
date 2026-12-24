@@ -1,4 +1,4 @@
-//! Public watch-page metadata only. Never persist the temporary URLs in these structs.
+//! Public watch-page data and packaged downloader. Never persist temporary URLs.
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use reqwest::{
     blocking::{Client, Response},
@@ -23,6 +23,7 @@ pub struct Video {
     pub duration: u64,
     pub thumbnail: String,
     pub catalog: Vec<String>,
+    pub sabr: bool,
     pub streams: Vec<Stream>,
     pub captions: Vec<Caption>,
 }
@@ -30,7 +31,7 @@ pub struct Video {
 #[derive(Clone, Debug)]
 pub struct Stream {
     pub id: String,
-    pub url: String,
+    pub url: Option<String>,
     pub ext: String,
     pub height: u32,
     pub fps: u32,
@@ -47,7 +48,22 @@ pub struct Caption {
     pub label: String,
 }
 
-fn video_id(input: &str) -> Result<String> {
+pub fn lowest(choices: &[&Stream]) -> Option<usize> {
+    choices
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.video && s.height > 0)
+        .min_by_key(|(_, s)| {
+            (
+                s.height,
+                if s.size == 0 { u64::MAX } else { s.size },
+                s.bitrate,
+            )
+        })
+        .map(|(index, _)| index)
+}
+
+pub fn video_id(input: &str) -> Result<String> {
     let input = input.trim();
     ensure!(
         input.len() <= 8192 && !input.contains(['\\', '\n', '\r', '\t']),
@@ -103,6 +119,11 @@ enum Resource {
 }
 
 fn resource(url: &Url) -> Option<Resource> {
+    #[cfg(test)]
+    if url.scheme() == "http" && url.host_str() == Some("127.0.0.1") && url.path() == "/sample.mp4"
+    {
+        return Some(Resource::Media);
+    }
     if url.scheme() != "https"
         || url.port().is_some()
         || !url.username().is_empty()
@@ -131,20 +152,37 @@ fn get(url: Url) -> Result<Response> {
         .timeout(Duration::from_secs(15))
         .build()
         .map_err(|_| anyhow!("Ağ istemcisi başlatılamadı."))?;
-    let response = client
-        .get(url)
-        .header("Accept-Language", "tr-TR")
-        .send()
-        .map_err(|e| {
-            if e.is_timeout() {
-                anyhow!("Bağlantı zaman aşımına uğradı.")
-            } else {
-                anyhow!("YouTube bağlantısı kurulamadı.")
-            }
-        })?;
+    let send = || {
+        client
+            .get(url.clone())
+            .header("Accept-Language", "tr-TR")
+            .send()
+    };
+    let first = send();
+    let transient = match &first {
+        Err(e) => e.is_timeout() || e.is_connect(),
+        Ok(r) => {
+            matches!(r.status().as_u16(), 500 | 502 | 503 | 504)
+                && !r.headers().contains_key("Retry-After")
+        }
+    };
+    let response = if transient {
+        drop(first);
+        std::thread::sleep(Duration::from_millis(450));
+        send()
+    } else {
+        first
+    }
+    .map_err(|e| {
+        if e.is_timeout() {
+            anyhow!("Bağlantı zaman aşımına uğradı.")
+        } else {
+            anyhow!("YouTube bağlantısı kurulamadı.")
+        }
+    })?;
     match response.status().as_u16() {
         200 => Ok(response),
-        401 | 403 => bail!("Erişim reddedildi. Bağlantıyı yeniden analiz edin."),
+        code @ (401 | 403) => bail!("YouTube erişimi reddetti (HTTP {code})."),
         404 | 410 => bail!("İçerik bulunamadı veya kaldırıldı."),
         429 => bail!("YouTube istek sınırına ulaşıldı. Daha sonra tekrar deneyin."),
         300..=399 => bail!("YouTube yönlendirme istedi. Oturum ve onay sayfaları desteklenmiyor."),
@@ -179,15 +217,31 @@ pub fn thumbnail(url: &str) -> Result<Vec<u8>> {
     limited(response, 4 * 1024 * 1024)
 }
 
+#[cfg(test)]
 pub fn analyze(input: &str) -> Result<Video> {
+    analyze_cancellable(input, &AtomicBool::new(false))
+}
+
+pub fn analyze_cancellable(input: &str, cancel: &AtomicBool) -> Result<Video> {
     let id = video_id(input)?;
     let url = Url::parse(&format!("https://www.youtube.com/watch?v={id}"))
         .context("Bağlantı oluşturulamadı.")?;
     let body = limited(get(url)?, 12 * 1024 * 1024)?;
-    parse_page(
+    let mut video = parse_page(
         std::str::from_utf8(&body).context("Sayfa metni okunamadı.")?,
         &id,
-    )
+    )?;
+    if video.streams.is_empty() || video.sabr {
+        match crate::downloader::formats(&id, cancel) {
+            Ok(streams) => {
+                video.catalog = streams.iter().map(|s| s.label.clone()).collect();
+                video.streams = streams;
+            }
+            Err(error) if video.streams.is_empty() => return Err(error),
+            Err(_) => {}
+        }
+    }
+    Ok(video)
 }
 
 fn number(value: &Value) -> u64 {
@@ -232,8 +286,15 @@ fn parse_page(html: &str, id: &str) -> Result<Video> {
     match status["status"].as_str() {
         Some("OK") => (),
         Some("LIVE_STREAM_OFFLINE") => bail!("Canlı yayın şu anda çevrimdışı."),
-        Some("LOGIN_REQUIRED" | "AGE_CHECK_REQUIRED" | "CONTENT_CHECK_REQUIRED") => {
-            bail!("Video özel veya oturum doğrulaması gerektiriyor.")
+        Some("AGE_CHECK_REQUIRED") => {
+            bail!("YouTube yaş doğrulaması istiyor. Bu videoyu ProTube üzerinden indiremiyoruz.")
+        }
+        Some("LOGIN_REQUIRED" | "CONTENT_CHECK_REQUIRED") => {
+            let reason = status["reason"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("YouTube oturum veya içerik onayı istiyor.");
+            bail!("YouTube yanıtı: {reason}. ProTube bu videoya oturumsuz erişemiyor.")
         }
         _ => bail!(
             "Video kullanılamıyor. {}",
@@ -276,7 +337,7 @@ fn parse_page(html: &str, id: &str) -> Result<Video> {
                 if !catalog.contains(&stream.label) {
                     catalog.push(stream.label.clone());
                 }
-                if !stream.url.is_empty() {
+                if stream.url.is_some() {
                     streams.push(stream);
                 }
             }
@@ -299,7 +360,10 @@ fn parse_page(html: &str, id: &str) -> Result<Video> {
             let name = track["name"]["simpleText"]
                 .as_str()
                 .or_else(|| track["languageCode"].as_str())?;
-            let label = if track["kind"] == "asr" {
+            let label = if track["kind"] == "asr"
+                && !name.to_lowercase().contains("otomatik")
+                && !name.to_lowercase().contains("auto-generated")
+            {
                 format!("{name} (otomatik)")
             } else {
                 name.to_owned()
@@ -317,6 +381,7 @@ fn parse_page(html: &str, id: &str) -> Result<Video> {
         duration: number(&details["lengthSeconds"]),
         thumbnail,
         catalog,
+        sabr: player["streamingData"]["serverAbrStreamingUrl"].is_string(),
         streams,
         captions,
     })
@@ -368,8 +433,7 @@ fn format_entry(item: &Value, combined: bool) -> Option<Stream> {
                 && item.get("signatureCipher").is_none()
                 && item.get("cipher").is_none()
         })
-        .map(String::from)
-        .unwrap_or_default();
+        .map(String::from);
     Some(Stream {
         id,
         url,
@@ -395,9 +459,64 @@ fn mime(response: &Response) -> &str {
         .unwrap_or_default()
 }
 
+fn expires_soon(url: &str, now: u64) -> bool {
+    Url::parse(url).ok().is_some_and(|url| {
+        url.query_pairs().any(|(key, value)| {
+            key == "expire"
+                && value
+                    .parse::<u64>()
+                    .is_ok_and(|t| t <= now.saturating_add(30))
+        })
+    })
+}
+
+fn matching_stream<'a>(fresh: &'a Video, selected: &Stream) -> Result<&'a Stream> {
+    fresh
+        .streams
+        .iter()
+        .find(|f| {
+            f.id == selected.id
+                && f.ext == selected.ext
+                && f.height == selected.height
+                && f.fps == selected.fps
+                && f.video == selected.video
+                && f.audio == selected.audio
+        })
+        .context("Seçtiğin biçim artık sunulmuyor. Videoyu yeniden analiz et.")
+}
+
+pub fn download_stream(
+    source: &str,
+    selected: &Stream,
+    dest: &Path,
+    cancel: &AtomicBool,
+    progress: &dyn Fn(u64, u64),
+) -> Result<()> {
+    let Some(url) = selected.url.as_ref() else {
+        return crate::downloader::fetch(&video_id(source)?, selected, dest, cancel, progress);
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    let fresh;
+    let stream = if expires_soon(url, now) {
+        ensure!(!cancel.load(Ordering::Relaxed), "İşlem iptal edildi.");
+        fresh = analyze_cancellable(source, cancel)?;
+        matching_stream(&fresh, selected)?
+    } else {
+        selected
+    };
+    if let Some(url) = &stream.url {
+        download(url, dest, stream.size, cancel, progress)
+    } else {
+        crate::downloader::fetch(&video_id(source)?, stream, dest, cancel, progress)
+    }
+}
+
 pub fn download(
     url: &str,
     dest: &Path,
+    expected: u64,
     cancel: &AtomicBool,
     progress: &dyn Fn(u64, u64),
 ) -> Result<()> {
@@ -425,7 +544,11 @@ pub fn download(
         },
         "Sunucu beklenen dosyayı göndermedi."
     );
-    let total = response.content_length().unwrap_or_default();
+    let total = response.content_length().unwrap_or(expected);
+    ensure!(
+        expected == 0 || expected == total,
+        "Medya boyutu seçimle uyuşmuyor. Videoyu yeniden analiz et."
+    );
     let mut file = File::create_new(dest).context("Geçici dosya oluşturulamadı.")?;
     let result = transfer(response, &mut file, total, caption, cancel, progress);
     drop(file);
@@ -547,8 +670,23 @@ mod tests {
         assert_eq!(v.catalog.len(), 5);
         assert_eq!(v.streams.len(), 2);
         assert!(v.streams[0].video && v.streams[0].audio);
-        assert!(v.streams[0].url.ends_with("?a=b&c=d"));
+        assert!(v.streams[0].url.as_ref().unwrap().ends_with("?a=b&c=d"));
         assert_eq!(v.streams[1].size, 900);
+        let mut low = v.streams[0].clone();
+        low.height = 144;
+        let mut small = low.clone();
+        small.size = 200;
+        assert_eq!(
+            lowest(&[&v.streams[1], &v.streams[0], &small, &low]),
+            Some(2)
+        );
+        assert_eq!(lowest(&[&v.streams[1]]), None);
+        assert!(expires_soon("https://example.org/?expire=123", 100));
+        assert!(!expires_soon("https://example.org/?expire=999", 100));
+        assert_eq!(matching_stream(&v, &v.streams[1]).unwrap().size, 900);
+        let mut other = v.streams[1].clone();
+        other.id.push_str("-de");
+        assert!(matching_stream(&v, &other).is_err());
         assert!(!v.streams[1].video && v.streams[1].audio);
         assert_eq!(v.captions.len(), 1);
         assert!(v.captions[0].url.ends_with("&fmt=vtt"));
@@ -557,6 +695,75 @@ mod tests {
         let v = parse_page(&html.replace("\"url\"", "\"missing\""), "jNQXAC9IVRw").unwrap();
         assert_eq!(v.catalog.len(), 5);
         assert!(v.streams.is_empty());
+    }
+
+    #[test]
+    fn restricted_and_player_only_are_different() {
+        let login = r#"ytInitialPlayerResponse = {"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Yaşınızı doğrulamak için oturum açın"}}"#;
+        assert!(
+            parse_page(login, "id")
+                .unwrap_err()
+                .to_string()
+                .contains("Yaşınızı")
+        );
+        let public = r#"ytInitialPlayerResponse = {"playabilityStatus":{"status":"OK"},"videoDetails":{"videoId":"id","title":"Public"},"streamingData":{"serverAbrStreamingUrl":"https://example.org/","adaptiveFormats":[{"itag":137,"mimeType":"video/mp4","height":1080}]}}"#;
+        let video = parse_page(public, "id").unwrap();
+        assert!(video.sabr && video.streams.is_empty());
+        assert_eq!(video.catalog.len(), 1);
+    }
+
+    #[test]
+    #[ignore = "Read-only check of user-provided watch pages"]
+    fn live_watch_checks() {
+        let ids = std::env::var("PROTUBE_WATCH_TESTS")
+            .expect("Provide two public IDs and one age-restricted ID, separated by commas");
+        let ids: Vec<_> = ids.split(',').collect();
+        assert_eq!(ids.len(), 3);
+        for (i, id) in ids.into_iter().enumerate() {
+            match analyze(&format!("https://www.youtube.com/watch?v={id}")) {
+                Ok(v) => {
+                    assert_eq!(v.id, id);
+                    println!(
+                        "{id} catalog={} selectable={} sabr={}",
+                        v.catalog.len(),
+                        v.streams.len(),
+                        v.sabr
+                    );
+                }
+                Err(e) => {
+                    println!("{id}: {e}");
+                    assert!(i == 2 && e.to_string().contains("Yaş"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn http_retry_preserves_bytes_and_does_not_retry_forbidden() {
+        use std::net::TcpListener;
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!("http://{}/media", server.local_addr().unwrap())).unwrap();
+        let handle = std::thread::spawn(move || {
+            for status in ["503 Unavailable", "200 OK", "403 Forbidden"] {
+                let (mut client, _) = server.accept().unwrap();
+                let mut buf = [0; 4096];
+                assert!(client.read(&mut buf).unwrap() > 0);
+                write!(client,"HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: video/mp4\r\nContent-Length: 12\r\n\r\n0000ftypisom").unwrap();
+            }
+        });
+        let mut output = Vec::new();
+        transfer(
+            get(url.clone()).unwrap(),
+            &mut output,
+            12,
+            false,
+            &AtomicBool::new(false),
+            &|_, _| {},
+        )
+        .unwrap();
+        assert_eq!(output, b"0000ftypisom");
+        assert!(get(url).unwrap_err().to_string().contains("403"));
+        handle.join().unwrap();
     }
 
     #[test]
@@ -607,7 +814,7 @@ mod tests {
         assert_eq!(v.id, "jNQXAC9IVRw");
         assert!(!v.title.is_empty());
         println!(
-            "{} / {} / {} sn / {} biçim, {} doğrudan akış, {} altyazı",
+            "{} / {} / {} sn / {} biçim, {} seçilebilir akış, {} altyazı",
             v.title,
             v.channel,
             v.duration,
