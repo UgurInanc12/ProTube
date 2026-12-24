@@ -1,109 +1,55 @@
 # ProTube
 
-Professional YouTube video downloader with a modern desktop GUI.
+A Windows desktop prototype written in Rust. It analyzes YouTube links, organizes local media into sessions and runs conversions offline. The interface is in Turkish. No Python, yt-dlp, Node.js, browser cookies or remote conversion service is used.
 
-Single EXE, no installation required. Download videos, convert formats, extract audio.
+**Download limitation** — This prototype can transfer directly supplied media URLs from a supported YouTube watch page. Many current pages provide only player-managed SABR streams. On those pages ProTube lists the reported formats, but cannot save the video or audio. Live metadata tests returned no direct streams. This is not a universal YouTube downloader. Streams requiring sign-in, DRM, signature processing or a live broadcast are unsupported. Use only material you are authorized to download.
 
-## Features
+## Run on Windows x64
 
-- **Download**: Paste any YouTube URL, group available video formats by resolution and FPS, then choose a codec, dynamic range, container, and audio policy
-- **Audio pairing**: Automatically pair a compatible audio stream with video-only formats, select a specific audio track, or download video without audio
-- **Text tracks**: Choose manual subtitles or automatic captions/transcripts as an additional file when the source provides them
-- **Convert**: Transcode downloaded videos to MP4, MKV, AVI, WebM, or MOV with custom bitrate. GPU acceleration (NVIDIA NVENC, AMD AMF, Intel QSV) is available when supported
-- **Extract Audio**: Pull audio tracks as MP3, AAC, WAV, OGG, M4A
-- **Subtitle support**: Download and embed subtitles in any language
-- **Session management**: Each download creates a session folder. Browse, convert, and extract from past downloads
-- **Real progress**: FFmpeg progress parsing shows actual encoding percentage
-- **Cancel support**: Stop any operation mid-process
-- **Retry handling**: Retry transient download failures once and preserve the final error detail for troubleshooting
-- **Session handoff**: Open the Convert tab directly on the session that just finished downloading
+Extract the complete portable folder and launch `ProTube.exe`. Leave `tools` next to it. The application does not install or download software on startup. A graphics driver supporting OpenGL is required.
 
-## Requirements
+- **Yeni indirme** accepts watch, short-link, Shorts, Music and embed URLs for a single video. Playlist parameters do not start a batch. With direct streams, choose a video, silent video, audio or available WebVTT track. The app can pair separate tracks. If only a combined stream exists it can extract MP3 locally. Signed URLs expire and may require analyzing again.
+- **Dosya aç** copies media into a new session. Multiple files and drag-and-drop are supported. You can also import [your own exports from YouTube Studio](https://support.google.com/youtube/answer/56100).
+- **Kütüphane** groups originals and outputs in a single directory per session. Choose any file in a session for the next operation. Open an existing library by selecting its parent folder in **Ayarlar**. Old `sessions.json` indexes are read without updating them. Local files must remain inside each session folder.
+- **Kuyruk** runs one job at a time. Pause dispatch, remove pending jobs, cancel the current operation or retry a failed one. Active transfers are not resumable. A pending network read can delay cancellation. History lasts for the current process.
+- **Ayarlar** stores the library root, automatic analysis preference and preferred encoder locally. Default library location is the user's Videos folder under `ProTube Sessions`.
 
-- Windows 10+
-- [Node.js](https://nodejs.org/) (for YouTube's JavaScript challenges, required by yt-dlp)
-- [FFmpeg](https://www.gyan.dev/ffmpeg/builds/) (auto-downloaded on first launch if not found)
+## Media tools
 
-## Quick Start
+Convert to MP4, MOV, MKV, AVI or WebM, strip sound, remux compatible streams, or export MP3, AAC, M4A, FLAC, WAV, OGG or Opus. CPU options include H.264, HEVC and AV1. NVENC, AMF and QSV depend on the driver, hardware and codec. Choose CPU if a hardware encoder fails. HDR re-encoding is disabled to avoid incorrect color conversion. Remuxing preserves the original streams where the destination allows them.
 
-Download `ProTube.exe` from the [UgurInanc12/ProTube releases](https://github.com/UgurInanc12/ProTube/releases), then double-click to run.
+The Windows packaging script downloads the pinned [Gyan FFmpeg essentials build](https://www.gyan.dev/ffmpeg/builds/), checks its SHA-256 digest and places FFmpeg and FFprobe in the private tools directory. These separate executables are GPLv3-licensed. Their license, build configuration and corresponding source reference are in `tools/LICENSE` and `tools/README.txt`. [FFmpeg source](https://github.com/FFmpeg/FFmpeg/commit/946fcce07b) and [distribution guidance](https://ffmpeg.org/legal.html).
 
-## Development
+## Build and test
 
-```bash
-python -m venv .venv
-source .venv/Scripts/activate
-pip install -r requirements.txt
-python -m src.main
+Use Windows x64, recent stable Rust with MSVC, Visual Studio C++ Build Tools, Windows SDK and PowerShell 7. The end user does not need these. Build and packaging require network access on the first run.
+
+```powershell
+cargo fmt --check
+cargo clippy --release --locked --all-targets -- -D warnings
+cargo test --release --locked
+./package.ps1
 ```
 
-## Build
+The outputs are `portable/ProTube.exe` and `target/ProTube-Windows.zip`. A bare Cargo build does not populate the tools directory.
 
-```bash
-python build.py
-# Output: dist/ProTube.exe (~50 MB)
+Optional integration tests after packaging
+
+```powershell
+New-Item -ItemType Directory -Force target/release/deps/tools | Out-Null
+Copy-Item portable/tools/*.exe target/release/deps/tools
+cargo test --release --locked packaged_media -- --ignored --nocapture
+cargo test --release --locked live_metadata -- --ignored --nocapture
 ```
 
-## CLI Testing
+The offline integration test uses a one-second color frame with silent audio. It checks audio extraction, collision-safe repeated exports, conversion, stream copying, merging, session discovery and original-file preservation. The live test requests watch-page metadata only. It reports direct stream availability separately.
 
-```bash
-python cli_test.py fetch <url>           # Fetch metadata
-python cli_test.py download <url>        # Download at lowest quality
-python cli_test.py convert <filepath>    # Transcode with FFmpeg
-python cli_test.py audio <filepath>      # Extract audio
-```
+## Source layout
 
-## Architecture
-
-```
-src/
-  main.py                    # Entry point
-  app.py                     # Application controller, theme, FFmpeg check
-  core/
-    engine.py                # yt-dlp wrapper with multi-strategy auth
-    download_options.py      # Audio pairing and container compatibility rules
-    models.py                # Dataclasses: VideoInfo, FormatInfo, etc.
-    session_manager.py       # Session persistence, file organization
-    transcoder.py            # FFmpeg transcode orchestration
-  gui/
-    main_window.py           # Tabbed layout: Download / Convert / Audio
-    url_bar.py               # URL input with fetch button
-    video_info.py            # Thumbnail, title, channel, duration display
-    format_selector.py       # Format selection with tabs (video/audio/subtitles)
-    format_options.py        # Resolution grouping, codec labels, HDR, and text tracks
-    convert_panel.py         # Convert tab: session list + GPU/codec/bitrate controls
-    audio_panel.py           # Audio tab: session list + format selection
-    session_list.py          # Reusable session sidebar with double-click Explorer
-    session_view.py          # Download progress + post-processing
-  utils/
-    ffmpeg.py                # FFmpeg discovery, auto-download, command building
-    logging_setup.py         # Timestamped file logging
-```
-
-## Tech Stack
-
-- **Python 3.11** + **customtkinter** (dark-themed modern UI)
-- **yt-dlp** (YouTube download engine with multi-strategy auth)
-- **FFmpeg** (video processing, auto-downloaded essentials build)
-- **PyInstaller** (single EXE packaging)
-
-## How Authentication Works
-
-YouTube sometimes requires sign-in to verify you're not a bot. ProTube tries multiple strategies in order:
-
-1. No authentication (works for most videos)
-2. Chrome browser cookies
-3. Edge browser cookies
-4. `cookies.txt` file (if placed in sessions directory)
-
-For persistent auth issues, install the "Get cookies.txt LOCALLY" Chrome extension, export cookies from youtube.com, and save to `ProTube Sessions/cookies.txt`.
-
-## Premiere Pro Compatibility
-
-For the safest Premiere Pro workflow, convert downloaded WebM/VP9/Opus or AV1 media to H.264 MP4 with AAC audio. H.264 MP4 is the default compatibility target. HEVC MP4 can be useful for smaller files, but support depends on the installed Premiere Pro version, Windows codecs, and hardware decoding support. The Convert tab also exposes other formats for workflows that do not require maximum Premiere compatibility.
-
-The current release organizes format selection and download assets, while vendor-specific quality policies and stricter Premiere-oriented FFmpeg flags are being developed separately.
-
-## License
-
-MIT
+| Module | Responsibility |
+| --- | --- |
+| `main.rs`, `style.rs` | Native eframe/egui interface, background events and queue |
+| `source.rs` | Link normalization, watch-page parsing and bounded streaming |
+| `jobs.rs` | Import, transfer, pairing and file publication |
+| `library.rs` | Session records, discovery and filename safety |
+| `media.rs` | FFmpeg and FFprobe subprocesses, validation and cancellation |

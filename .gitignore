@@ -1,39 +1,20 @@
-# Python
-__pycache__/
-*.pyc
-*.pyo
-.venv/
-*.egg-info/
-*.egg
-
-# Build
-build/
-dist/
+/target/
+/portable/
+/ProTube Sessions/
+/sessions/
+/dist/
+/build/
+/bin/
 *.spec
-
-# Environment
+.venv/
+__pycache__/
 .env
-
-# IDE
+*.log
 .vscode/
 .idea/
-*.swp
-*.swo
-
-# OS
 Thumbs.db
 .DS_Store
-
-# FFmpeg (downloaded at runtime)
-bin/
-ffmpeg.zip
-
-# Sessions and logs
-sessions/
-
-# Internal planning
 .hermes/
-
-# graphify generated output
-graphify-out/
-graph.json
+/graphify-out/
+/graph.json
+/PLAN.md
