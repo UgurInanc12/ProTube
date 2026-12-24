@@ -238,9 +238,8 @@ fn track(f: &Value) -> Option<Stream> {
         };
         format!("{width}×{height} · {fps} fps · {ext} · {codec}{hdr}{audio}")
     } else {
-        let lang = f["language"].as_str().unwrap_or("Ses");
         let drc = if id.ends_with("-drc") { " · DRC" } else { "" };
-        format!("{lang} · {kbps} kbps · {ext} · {codec}{drc}")
+        format!("{kbps} kbps · {ext} · {codec}{drc}")
     };
     Some(Stream {
         id: id.into(),
@@ -252,6 +251,8 @@ fn track(f: &Value) -> Option<Stream> {
         size,
         video: v.is_some(),
         audio: a.is_some(),
+        language: f["language"].as_str().unwrap_or_default().into(),
+        language_preference: f["language_preference"].as_i64().unwrap_or(-1),
         label,
     })
 }
@@ -301,12 +302,24 @@ pub fn fetch(
     let dir = dest.with_extension("parts");
     fs::create_dir(&dir)?;
     let result = (|| -> Result<()> {
+        // A numbered format can point at a different dub after a fresh extraction.
+        let mut format = stream.id.clone();
+        if stream.audio && !stream.language.is_empty() {
+            ensure!(
+                stream
+                    .language
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
+                "Geçersiz ses dili."
+            );
+            format.push_str(&format!("[language={}]", stream.language));
+        }
         let mut cmd = command()?;
         cmd.current_dir(&dir).args([
             "--no-overwrites", "--no-simulate", "--quiet", "--newline", "--progress",
             "--progress-template",
             "download:PT:%(progress.downloaded_bytes)s:%(progress.total_bytes)s:%(progress.total_bytes_estimate)s",
-            "--format", &stream.id, "--output", "media.%(ext)s",
+            "--format", &format, "--output", "media.%(ext)s",
         ]);
         run(
             cmd,
@@ -338,6 +351,52 @@ pub fn fetch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn audio_choice_filters_before_automatic_and_manual_selection() {
+        let audio = |id, language, preference, ext| {
+            track(&serde_json::json!({
+                "format_id":id, "protocol":"https", "ext":ext, "language":language,
+                "language_preference":preference, "acodec":"opus", "vcodec":"none",
+            }))
+            .unwrap()
+        };
+        let ta = audio("251-12", "ta", -1, "webm");
+        let en = audio("251-13", "en-US", 10, "webm");
+        let m4a = audio("140-13", "en-US", 10, "m4a");
+        let tracks = [&ta, &en, &m4a];
+        let video = track(&serde_json::json!({"format_id":"18", "protocol":"https",
+            "ext":"mp4", "vcodec":"avc1", "height":360, "acodec":"mp4a"}))
+        .unwrap();
+        assert_eq!(crate::languages(&tracks), ["en-US", "ta"]);
+        assert!(!en.label.contains("en-US"));
+        let ctx = eframe::egui::Context::default();
+        let _ = ctx.run(Default::default(), |ctx| {
+            eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                for (language, quality, paired, expected) in [
+                    (0, 0, true, "140-13"),
+                    (0, 0, false, "251-13"),
+                    (0, 1, true, "251-13"),
+                    (0, 2, false, "140-13"),
+                    (1, 0, true, "251-12"),
+                    (1, 1, false, "251-12"),
+                ] {
+                    ui.push_id((language, quality, paired), |ui| {
+                        let mut choice = crate::AudioChoice { language, quality };
+                        let selected = choice.select(ui, &tracks, 490., |options| {
+                            assert_eq!(options.len(), if language == 0 { 2 } else { 1 });
+                            if paired {
+                                crate::compatible_audio(options, &video)
+                            } else {
+                                options[0]
+                            }
+                        });
+                        assert_eq!(selected.id, expected);
+                    });
+                }
+            });
+        });
+    }
+
     #[test]
     fn only_supported_tracks() {
         let mut f = serde_json::json!({"format_id":"394","protocol":"https","ext":"mp4","vcodec":"av01","acodec":"none","height":144});

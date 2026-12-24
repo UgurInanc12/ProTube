@@ -39,6 +39,8 @@ pub struct Stream {
     pub size: u64,
     pub video: bool,
     pub audio: bool,
+    pub language: String,
+    pub language_preference: i64,
     pub label: String,
 }
 
@@ -48,6 +50,7 @@ pub struct Caption {
     pub label: String,
 }
 
+#[cfg(test)]
 pub fn lowest(choices: &[&Stream]) -> Option<usize> {
     choices
         .iter()
@@ -406,9 +409,8 @@ fn format_entry(item: &Value, combined: bool) -> Option<Stream> {
         let sound = if audio { " + ses" } else { "" };
         format!("{width}×{height} · {fps} fps · {ext}{sound}")
     } else {
-        let language = item["audioTrack"]["displayName"].as_str().unwrap_or("Ses");
         let drc = if item["isDrc"] == true { " · DRC" } else { "" };
-        format!("{language} · {} kbps · {ext}{drc}", bitrate / 1000)
+        format!("{} kbps · {ext}{drc}", bitrate / 1000)
     };
     if let Some((_, codec)) = mime.split_once("codecs=\"") {
         label.push_str(" · ");
@@ -444,6 +446,14 @@ fn format_entry(item: &Value, combined: bool) -> Option<Stream> {
         size: number(&item["contentLength"]),
         video,
         audio,
+        language: item["audioTrack"]["id"]
+            .as_str()
+            .and_then(|id| id.split('.').next())
+            .filter(|code| !code.is_empty())
+            .or_else(|| item["audioTrack"]["displayName"].as_str())
+            .unwrap_or_default()
+            .into(),
+        language_preference: i64::from(item["audioTrack"]["audioIsDefault"] == true),
         label,
     })
 }
@@ -481,6 +491,7 @@ fn matching_stream<'a>(fresh: &'a Video, selected: &Stream) -> Result<&'a Stream
                 && f.fps == selected.fps
                 && f.video == selected.video
                 && f.audio == selected.audio
+                && f.language == selected.language
         })
         .context("Seçtiğin biçim artık sunulmuyor. Videoyu yeniden analiz et.")
 }
@@ -655,7 +666,7 @@ mod tests {
         "streamingData":{
             "formats":[{"itag":18,"mimeType":"video/mp4","height":360,"url":"https://r1.googlevideo.com/videoplayback?a=b\u0026c=d"}],
             "adaptiveFormats":[
-              {"itag":140,"mimeType":"audio/mp4","contentLength":"900","url":"https://r2.googlevideo.com/videoplayback"},
+              {"itag":140,"mimeType":"audio/mp4","contentLength":"900","audioTrack":{"id":"tr.4","audioIsDefault":true},"url":"https://r2.googlevideo.com/videoplayback"},
               {"itag":248,"mimeType":"video/webm","height":1080,"signatureCipher":"unused"},
               {"itag":137,"mimeType":"video/mp4","height":1080,"url":"https://r3.googlevideo.com.evil.example/videoplayback"},
               {"itag":136,"mimeType":"video/mp4","height":720,"drmFamilies":["DRM"],"url":"https://r1.googlevideo.com/videoplayback"}
@@ -672,6 +683,8 @@ mod tests {
         assert!(v.streams[0].video && v.streams[0].audio);
         assert!(v.streams[0].url.as_ref().unwrap().ends_with("?a=b&c=d"));
         assert_eq!(v.streams[1].size, 900);
+        assert_eq!(v.streams[1].language, "tr");
+        assert_eq!(v.streams[1].language_preference, 1);
         let mut low = v.streams[0].clone();
         low.height = 144;
         let mut small = low.clone();
@@ -685,6 +698,9 @@ mod tests {
         assert!(!expires_soon("https://example.org/?expire=999", 100));
         assert_eq!(matching_stream(&v, &v.streams[1]).unwrap().size, 900);
         let mut other = v.streams[1].clone();
+        other.language = "de".into();
+        assert!(matching_stream(&v, &other).is_err());
+        other = v.streams[1].clone();
         other.id.push_str("-de");
         assert!(matching_stream(&v, &other).is_err());
         assert!(!v.streams[1].video && v.streams[1].audio);

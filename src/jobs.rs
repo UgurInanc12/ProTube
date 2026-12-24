@@ -20,7 +20,7 @@ pub enum Task {
     Text(String),
     Fetch {
         first: Stream,
-        audio: Option<Stream>,
+        audio: Option<Box<Stream>>,
         silent: bool,
         extract: bool,
     },
@@ -327,7 +327,7 @@ mod tests {
             ext: stream_ext(first, Some(audio)),
             task: Task::Fetch {
                 first: first.clone(),
-                audio: Some(audio.clone()),
+                audio: Some(Box::new(audio.clone())),
                 silent: false,
                 extract: false,
             },
@@ -485,6 +485,8 @@ mod tests {
             size,
             video: true,
             audio: false,
+            language: String::new(),
+            language_preference: 0,
             label: "test".into(),
         };
         let copy = run(Job {

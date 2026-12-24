@@ -95,6 +95,102 @@ const INPUTS: &[&str] = &[
     "mp4", "m4v", "mkv", "webm", "avi", "mov", "flv", "ts", "mpg", "mpeg", "3gp", "mp3", "aac",
     "wav", "ogg", "m4a", "flac", "opus", "weba", "mka", "vtt", "srt", "ass",
 ];
+#[derive(Default)]
+struct AudioChoice {
+    language: usize,
+    quality: usize,
+}
+
+fn languages<'a>(tracks: &[&'a source::Stream]) -> Vec<&'a str> {
+    let mut codes: Vec<_> = tracks.iter().map(|s| s.language.as_str()).collect();
+    codes.sort_unstable();
+    codes.dedup();
+    let preferred = tracks.iter().min_by_key(|s| {
+        (
+            std::cmp::Reverse(s.language_preference),
+            s.language.is_empty(),
+        )
+    });
+    if let Some(track) = preferred {
+        codes.sort_by_key(|&code| code != track.language);
+    }
+    codes
+}
+
+impl AudioChoice {
+    fn select<'a>(
+        &mut self,
+        ui: &mut Ui,
+        tracks: &[&'a source::Stream],
+        width: f32,
+        automatic: impl FnOnce(&[&'a source::Stream]) -> &'a source::Stream,
+    ) -> &'a source::Stream {
+        let codes = languages(tracks);
+        let left = 116.;
+        let right = width - left - ui.spacing().item_spacing.x;
+        ui.horizontal(|ui| {
+            let label = ui.label(muted("Ses dili"));
+            ui.add_space(left - label.rect.width());
+            ui.label(muted(if tracks[0].video {
+                "Kaynak video"
+            } else {
+                "Ses kalitesi"
+            }));
+        });
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.y = 4.;
+            let old = self.language;
+            ComboBox::from_id_salt("audio_language")
+                .width(left)
+                .height(340.)
+                .truncate()
+                .show_index(ui, &mut self.language, codes.len(), |i| {
+                    if codes[i].is_empty() {
+                        "Belirsiz".into()
+                    } else {
+                        codes[i].to_ascii_uppercase()
+                    }
+                });
+            if old != self.language {
+                self.quality = 0;
+            }
+            let options: Vec<_> = tracks
+                .iter()
+                .copied()
+                .filter(|s| s.language == codes[self.language])
+                .collect();
+            ComboBox::from_id_salt("audio")
+                .width(right)
+                .height(340.)
+                .truncate()
+                .show_index(ui, &mut self.quality, options.len() + 1, |i| {
+                    if i == 0 {
+                        "Otomatik"
+                    } else {
+                        &options[i - 1].label
+                    }
+                });
+            if self.quality == 0 {
+                automatic(&options)
+            } else {
+                options[self.quality - 1]
+            }
+        })
+        .inner
+    }
+}
+
+fn compatible_audio<'a>(
+    options: &[&'a source::Stream],
+    video: &source::Stream,
+) -> &'a source::Stream {
+    options
+        .iter()
+        .copied()
+        .find(|s| jobs::stream_ext(video, Some(s)) == video.ext)
+        .unwrap_or(options[0])
+}
+
 struct App {
     tx: mpsc::Sender<Msg>,
     rx: mpsc::Receiver<Msg>,
@@ -115,7 +211,7 @@ struct App {
     focus: bool,
     mode: usize,
     primary: usize,
-    audio: usize,
+    audio: AudioChoice,
     caption: usize,
     queue: VecDeque<Job>,
     active: Option<Active>,
@@ -188,7 +284,7 @@ impl App {
             focus: true,
             mode: 0,
             primary: 0,
-            audio: 0,
+            audio: AudioChoice::default(),
             caption: 0,
             queue: VecDeque::new(),
             active: None,
@@ -337,7 +433,7 @@ impl App {
                                 3
                             };
                             self.primary = 0;
-                            self.audio = 0;
+                            self.audio = AudioChoice::default();
                             self.caption = 0;
                             self.video = Some(v);
                         }
@@ -651,7 +747,6 @@ impl App {
                     if available[i] && chip(ui, label, self.mode == i) {
                         self.mode = i;
                         self.primary = 0;
-                        self.audio = 0;
                     }
                 }
             });
@@ -680,50 +775,31 @@ impl App {
                 return;
             }
             let extract = self.mode == 2 && combined_audio;
-            let choices = if extract {
-                ui.label(muted(
-                    "Ayrı ses akışı yok. Video indirilip yalnızca MP3 kaydedilecek.",
-                ));
-                v.streams
-                    .iter()
-                    .filter(|s| s.video && s.audio)
-                    .rev()
-                    .collect()
-            } else if self.mode == 2 {
-                audio.clone()
-            } else {
-                v.streams
-                    .iter()
-                    .filter(|s| s.video && (self.mode == 1 || s.audio || !audio.is_empty()))
-                    .collect()
-            };
-            if choices.is_empty() {
-                return;
-            }
             let width = ui.available_width().min(490.);
-            if self.mode < 2 && let Some(n) = source::lowest(&choices)
-                && chip(ui, &format!("En düşük çözünürlük · {}p", choices[n].height), self.primary == n)
-            {
-                self.primary = n;
-            }
-            ComboBox::from_id_salt("quality").width(width).show_index(
-                ui,
-                &mut self.primary,
-                choices.len(),
-                |i| &choices[i].label,
-            );
-            let first = choices[self.primary];
-            let second = if self.mode == 0 && !first.audio {
-                let preferred = audio.iter().position(|a| jobs::stream_ext(first,Some(a))==first.ext).unwrap_or(0);
-                ComboBox::from_id_salt("audio").width(width).show_index(
-                    ui,
-                    &mut self.audio,
-                    audio.len()+1,
-                    |i| if i==0 {format!("Otomatik · {}",audio[preferred].label)} else {audio[i-1].label.clone()},
-                );
-                Some(audio[self.audio.checked_sub(1).unwrap_or(preferred)])
+            let (first, second) = if combined_audio && self.mode != 1 {
+                if extract {
+                    ui.label(muted("Ayrı ses akışı yok. Video indirilip yalnızca MP3 kaydedilecek."));
+                }
+                let combined: Vec<_> = v.streams.iter().filter(|s| s.video && s.audio).collect();
+                let source = self.audio.select(ui, &combined, width, |options| {
+                    if extract { options[options.len() - 1] } else { options[0] }
+                });
+                (source, None)
+            } else if self.mode == 2 {
+                (self.audio.select(ui, &audio, width, |options| options[0]), None)
             } else {
-                None
+                let choices: Vec<_> = v.streams.iter().filter(|s| s.video).collect();
+                if choices.is_empty() { return; }
+                ComboBox::from_id_salt("quality").width(width).show_index(
+                    ui, &mut self.primary, choices.len(),
+                    |i| choices[i].label.trim_end_matches(" + ses"),
+                );
+                let first = choices[self.primary];
+                // Merge maps only the video from the first input, even if it has embedded audio.
+                let second = (self.mode == 0).then(|| {
+                    self.audio.select(ui, &audio, width, |options| compatible_audio(options, first))
+                });
+                (first, second)
             };
             let ext = if extract {
                 "mp3".into()
@@ -744,7 +820,7 @@ impl App {
                         ext.clone(),
                         Task::Fetch {
                             first: first.clone(),
-                            audio: second.cloned(),
+                            audio: second.cloned().map(Box::new),
                             silent: self.mode == 1,
                             extract,
                         },
